@@ -1,0 +1,308 @@
+pipeline {
+    agent any
+
+    parameters {
+        choice(name: 'DEPLOY_TYPE', choices: ['private', 'public'], description: 'Deployment type')
+        choice(name: 'PRIVATE_TARGET', choices: ['vm'], description: 'Private target (Oracle VirtualBox VM)')
+        choice(name: 'CLOUD', choices: ['', 'aws', 'azure'], description: 'Public cloud provider')
+        string(name: 'HOST_PORT', defaultValue: '', description: 'Unused for VM target')
+        string(name: 'APP_PORT', defaultValue: '3000', description: 'Port the app listens on')
+        string(name: 'REPO_URL', defaultValue: 'https://github.com/heroku/node-js-getting-started.git', description: 'Public HTTPS Git repository URL')
+        string(name: 'BRANCH', defaultValue: '', description: 'Optional branch (empty = repo default branch)')
+        string(name: 'FIREWALL_RULES', defaultValue: 'tcp|3000|0.0.0.0/0', description: 'Semicolon-separated proto|port|cidr rules')
+        choice(name: 'ACTION', choices: ['deploy', 'destroy'], description: 'Action to run')
+    }
+
+    stages {
+        stage('Validate') {
+            steps {
+                script {
+                    def reservedPorts = ['8080', '8000', '5173', '50000']
+                    def validTypes = ['private', 'public']
+                    def validPrivateTargets = ['vm']
+                    def validClouds = ['', 'aws', 'azure']
+                    def validActions = ['deploy', 'destroy']
+
+                    if (!validTypes.contains(params.DEPLOY_TYPE)) {
+                        error("Invalid DEPLOY_TYPE: ${params.DEPLOY_TYPE}")
+                    }
+                    if (params.DEPLOY_TYPE == 'public') {
+                        error("Public cloud deployment is not configured yet.")
+                    }
+                    if (!validPrivateTargets.contains(params.PRIVATE_TARGET)) {
+                        error("Invalid PRIVATE_TARGET: ${params.PRIVATE_TARGET}")
+                    }
+                    if (!validClouds.contains(params.CLOUD)) {
+                        error("Invalid CLOUD: ${params.CLOUD}")
+                    }
+                    if (!validActions.contains(params.ACTION)) {
+                        error("Invalid ACTION: ${params.ACTION}")
+                    }
+                    if (params.ACTION == 'destroy') {
+                        error("Destroy action is only for public cloud deployments.")
+                    }
+
+                    if (!(params.APP_PORT ==~ /^[0-9]{1,5}$/)) {
+                        error("Invalid APP_PORT: must be a number 1-65535")
+                    }
+                    def appPortNum = params.APP_PORT.toInteger()
+                    if (appPortNum < 1 || appPortNum > 65535) {
+                        error("APP_PORT out of range (1-65535): ${params.APP_PORT}")
+                    }
+                    if (reservedPorts.contains(params.APP_PORT)) {
+                        error("APP_PORT ${params.APP_PORT} is reserved (8080, 8000, 5173, 50000)")
+                    }
+
+                    if (params.HOST_PORT != null && params.HOST_PORT.trim() != '') {
+                        if (!(params.HOST_PORT ==~ /^[0-9]{1,5}$/)) {
+                            error("Invalid HOST_PORT: must be a number 1-65535")
+                        }
+                        def hostPortNum = params.HOST_PORT.toInteger()
+                        if (hostPortNum < 1 || hostPortNum > 65535 || reservedPorts.contains(params.HOST_PORT)) {
+                            error("HOST_PORT ${params.HOST_PORT} is invalid or reserved")
+                        }
+                    }
+
+                    def repoUrl = (params.REPO_URL ?: '').trim()
+                    if (!(repoUrl ==~ /^https:\/\/[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)+$/) || repoUrl.contains('..')) {
+                        error("Invalid REPO_URL: must be a public https:// Git URL")
+                    }
+
+                    def branch = (params.BRANCH ?: '').trim()
+                    if (branch != '') {
+                        if (!(branch ==~ /^[A-Za-z0-9._\/-]{1,100}$/) || branch.startsWith('-') || branch.contains('..')) {
+                            error("Invalid BRANCH name: ${branch}")
+                        }
+                    }
+
+                    def rawRules = (params.FIREWALL_RULES ?: '').trim()
+                    if (rawRules == '') {
+                        rawRules = "tcp|${params.APP_PORT}|0.0.0.0/0"
+                    }
+                    def cleanRules = []
+                    for (def item : rawRules.split(';')) {
+                        def rule = item.trim()
+                        if (rule == '') {
+                            continue
+                        }
+                        if (!(rule ==~ /^(tcp|udp)\|[0-9]{1,5}\|[0-9]{1,3}(\.[0-9]{1,3}){3}\/[0-9]{1,2}$/)) {
+                            error("Invalid firewall rule format: ${rule}")
+                        }
+                        def parts = rule.split('\\|')
+                        def rPort = parts[1].toInteger()
+                        if (rPort < 1 || rPort > 65535) {
+                            error("Firewall rule port out of range: ${rule}")
+                        }
+                        def cidrParts = parts[2].split('/')
+                        def prefix = cidrParts[1].toInteger()
+                        if (prefix < 0 || prefix > 32) {
+                            error("Firewall rule CIDR prefix out of range: ${rule}")
+                        }
+                        for (def oct : cidrParts[0].split('\\.')) {
+                            if (oct.toInteger() > 255) {
+                                error("Firewall rule IP octet out of range: ${rule}")
+                            }
+                        }
+                        cleanRules.add(rule)
+                    }
+                    if (cleanRules.isEmpty()) {
+                        error("FIREWALL_RULES must contain at least one rule")
+                    }
+
+                    if (!env.VM_HOST || env.VM_HOST.trim() == '' || !env.VM_PORT || env.VM_PORT.trim() == '') {
+                        error("Jenkins global environment variables VM_HOST and VM_PORT must be set.")
+                    }
+
+                    env.CLEAN_REPO_URL = repoUrl
+                    env.CLEAN_BRANCH = branch
+                    env.CLEAN_FIREWALL_RULES = cleanRules.join(';')
+                }
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                sh '''
+                    set -e
+                    rm -rf app
+                    if [ -n "$CLEAN_BRANCH" ]; then
+                        git clone --depth 1 --branch "$CLEAN_BRANCH" "$CLEAN_REPO_URL" app
+                    else
+                        git clone --depth 1 "$CLEAN_REPO_URL" app
+                    fi
+                '''
+            }
+        }
+
+        stage('Deploy') {
+            steps {
+                sh '''
+                    set -e
+                    SSH_OPTS="-i /var/jenkins_home/.ssh/vm_key -p ${VM_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
+                    APP_DIR="/opt/apps/app-${APP_PORT}"
+                    PID_FILE="/opt/apps/app-${APP_PORT}.pid"
+
+                    echo "Removing any old app on port ${APP_PORT}..."
+                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' APP_PORT='${APP_PORT}' bash -s" <<'REMOTE_CLEAN'
+set -e
+if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE" || true)
+    if [ -n "$OLD_PID" ]; then
+        pkill -P "$OLD_PID" 2>/dev/null || true
+        kill -9 "$OLD_PID" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+fi
+fuser -k "${APP_PORT}/tcp" 2>/dev/null || true
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR"
+REMOTE_CLEAN
+
+                    echo "Uploading source code to VM..."
+                    tar -czf - -C app . | ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "tar -xzf - -C ${APP_DIR}"
+
+                    echo "Installing dependencies and starting app on VM..."
+                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' APP_PORT='${APP_PORT}' bash -s" <<'REMOTE_DEPLOY'
+set -e
+cd "$APP_DIR"
+
+if [ -f "pom.xml" ]; then
+    echo "Detected Maven/Spring Boot project (pom.xml)"
+    if [ -f "./mvnw" ]; then
+        chmod +x ./mvnw
+        ./mvnw package -DskipTests
+    else
+        mvn package -DskipTests
+    fi
+    JAR_FILE=$(find target -maxdepth 1 -name "*.jar" ! -name "*.original" | head -n 1)
+    if [ -z "$JAR_FILE" ]; then
+        echo "ERROR: No runnable jar found in target/"
+        exit 1
+    fi
+    SERVER_PORT="$APP_PORT" nohup java -jar "$JAR_FILE" </dev/null >"$APP_DIR/app.log" 2>&1 &
+    echo $! > "$PID_FILE"
+
+elif [ -f "package.json" ]; then
+    APP_KIND=$(node -e '
+        const fs = require("fs");
+        const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+        const deps = Object.assign({}, pkg.dependencies || {}, pkg.devDependencies || {});
+        if (deps["vite"] || deps["react-scripts"]) {
+            console.log("static");
+        } else if (pkg.scripts && pkg.scripts.start) {
+            console.log("node");
+        } else {
+            console.log("unsupported");
+        }
+    ')
+
+    if [ "$APP_KIND" = "static" ]; then
+        echo "Detected React/Vite project (package.json)"
+        npm install
+        npm run build
+        if [ -d "dist" ]; then
+            SERVE_DIR="dist"
+        elif [ -d "build" ]; then
+            SERVE_DIR="build"
+        else
+            echo "ERROR: Build finished but neither dist/ nor build/ folder was created."
+            exit 1
+        fi
+        nohup serve -s "$SERVE_DIR" -l "$APP_PORT" </dev/null >"$APP_DIR/app.log" 2>&1 &
+        echo $! > "$PID_FILE"
+
+    elif [ "$APP_KIND" = "node" ]; then
+        echo "Detected Node.js project (package.json with start script)"
+        npm install
+        PORT="$APP_PORT" nohup npm start </dev/null >"$APP_DIR/app.log" 2>&1 &
+        echo $! > "$PID_FILE"
+
+    else
+        echo "ERROR: Unsupported package.json (no vite, react-scripts, or start script found)."
+        exit 1
+    fi
+else
+    echo "ERROR: Unsupported repository. Expected pom.xml or package.json."
+    exit 1
+fi
+REMOTE_DEPLOY
+                '''
+            }
+        }
+
+        stage('Health check') {
+            steps {
+                sh '''
+                    set -e
+                    SSH_OPTS="-i /var/jenkins_home/.ssh/vm_key -p ${VM_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
+                    APP_DIR="/opt/apps/app-${APP_PORT}"
+                    PID_FILE="/opt/apps/app-${APP_PORT}.pid"
+
+                    echo "Waiting 15 seconds before health check..."
+                    sleep 15
+
+                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' bash -s" <<'REMOTE_HEALTH'
+set -e
+if [ ! -f "$PID_FILE" ]; then
+    echo "ERROR: PID file missing."
+    tail -n 40 "$APP_DIR/app.log" 2>/dev/null || true
+    exit 1
+fi
+PID=$(cat "$PID_FILE")
+if ! kill -0 "$PID" 2>/dev/null; then
+    echo "ERROR: Application process (PID $PID) is not running. Last 40 log lines:"
+    tail -n 40 "$APP_DIR/app.log" 2>/dev/null || true
+    exit 1
+fi
+echo "Health check passed: PID $PID is running."
+REMOTE_HEALTH
+                '''
+            }
+        }
+
+        stage('Firewall') {
+            steps {
+                sh '''
+                    set -e
+                    SSH_OPTS="-i /var/jenkins_home/.ssh/vm_key -p ${VM_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
+
+                    echo "Applying UFW firewall rules on VM..."
+                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "CLEAN_FIREWALL_RULES='${CLEAN_FIREWALL_RULES}' bash -s" <<'REMOTE_UFW'
+set -e
+sudo ufw --force reset
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+sudo ufw allow 22/tcp
+
+IFS=';' read -ra RULES <<< "$CLEAN_FIREWALL_RULES"
+for RULE in "${RULES[@]}"; do
+    [ -z "$RULE" ] && continue
+    IFS='|' read -r PROTO PORT CIDR <<< "$RULE"
+    if [ "$CIDR" = "0.0.0.0/0" ]; then
+        sudo ufw allow "${PORT}/${PROTO}"
+    else
+        sudo ufw allow from "${CIDR}" to any port "${PORT}" proto "${PROTO}"
+    fi
+done
+
+sudo ufw --force enable
+sudo ufw status verbose
+REMOTE_UFW
+                '''
+            }
+        }
+
+        stage('Publish URL') {
+            steps {
+                script {
+                    def vmAddress = (env.VM_HOST.trim() == 'host.docker.internal') ? '192.168.56.10' : env.VM_HOST.trim()
+                    def finalUrl = "http://${vmAddress}:${params.APP_PORT}"
+                    writeFile file: 'url.txt', text: finalUrl
+                    echo "Published URL: ${finalUrl}"
+                }
+                archiveArtifacts artifacts: 'url.txt', fingerprint: true
+            }
+        }
+    }
+}
