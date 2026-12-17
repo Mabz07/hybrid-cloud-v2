@@ -5,7 +5,7 @@ variable "app_port" {
 
 variable "location" {
   type        = string
-  default     = "centralindia"
+  default     = "IndiaSouthCentral"
   description = "Azure region for the deployment"
 }
 
