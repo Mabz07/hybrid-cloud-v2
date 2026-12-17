@@ -5,7 +5,7 @@ pipeline {
         choice(name: 'DEPLOY_TYPE', choices: ['private', 'public'], description: 'Deployment type')
         choice(name: 'PRIVATE_TARGET', choices: ['vm'], description: 'Private target (Oracle VirtualBox VM)')
         choice(name: 'CLOUD', choices: ['', 'aws', 'azure'], description: 'Public cloud provider')
-        string(name: 'HOST_PORT', defaultValue: '', description: 'Unused for VM target')
+        string(name: 'HOST_PORT', defaultValue: '', description: 'Unused for VM targets')
         string(name: 'APP_PORT', defaultValue: '3000', description: 'Port the app listens on')
         string(name: 'REPO_URL', defaultValue: 'https://github.com/heroku/node-js-getting-started.git', description: 'Public HTTPS Git repository URL')
         string(name: 'BRANCH', defaultValue: '', description: 'Optional branch (empty = repo default branch)')
@@ -26,20 +26,26 @@ pipeline {
                     if (!validTypes.contains(params.DEPLOY_TYPE)) {
                         error("Invalid DEPLOY_TYPE: ${params.DEPLOY_TYPE}")
                     }
-                    if (params.DEPLOY_TYPE == 'public') {
-                        error("Public cloud deployment is not configured yet.")
-                    }
-                    if (!validPrivateTargets.contains(params.PRIVATE_TARGET)) {
-                        error("Invalid PRIVATE_TARGET: ${params.PRIVATE_TARGET}")
-                    }
-                    if (!validClouds.contains(params.CLOUD)) {
-                        error("Invalid CLOUD: ${params.CLOUD}")
-                    }
                     if (!validActions.contains(params.ACTION)) {
                         error("Invalid ACTION: ${params.ACTION}")
                     }
-                    if (params.ACTION == 'destroy') {
-                        error("Destroy action is only for public cloud deployments.")
+                    if (params.DEPLOY_TYPE == 'private') {
+                        if (!validPrivateTargets.contains(params.PRIVATE_TARGET)) {
+                            error("Invalid PRIVATE_TARGET: ${params.PRIVATE_TARGET}")
+                        }
+                        if (params.ACTION == 'destroy') {
+                            error("Destroy action is only for public cloud deployments.")
+                        }
+                        if (!env.VM_HOST || env.VM_HOST.trim() == '' || !env.VM_PORT || env.VM_PORT.trim() == '') {
+                            error("Jenkins global environment variables VM_HOST and VM_PORT must be set.")
+                        }
+                    } else {
+                        if (!validClouds.contains(params.CLOUD) || params.CLOUD == '') {
+                            error("CLOUD (azure or aws) is required for public deployments.")
+                        }
+                        if (params.CLOUD == 'aws') {
+                            error("AWS Terraform is not configured yet.")
+                        }
                     }
 
                     if (!(params.APP_PORT ==~ /^[0-9]{1,5}$/)) {
@@ -51,16 +57,6 @@ pipeline {
                     }
                     if (reservedPorts.contains(params.APP_PORT)) {
                         error("APP_PORT ${params.APP_PORT} is reserved (8080, 8000, 5173, 50000)")
-                    }
-
-                    if (params.HOST_PORT != null && params.HOST_PORT.trim() != '') {
-                        if (!(params.HOST_PORT ==~ /^[0-9]{1,5}$/)) {
-                            error("Invalid HOST_PORT: must be a number 1-65535")
-                        }
-                        def hostPortNum = params.HOST_PORT.toInteger()
-                        if (hostPortNum < 1 || hostPortNum > 65535 || reservedPorts.contains(params.HOST_PORT)) {
-                            error("HOST_PORT ${params.HOST_PORT} is invalid or reserved")
-                        }
                     }
 
                     def repoUrl = (params.REPO_URL ?: '').trim()
@@ -109,13 +105,10 @@ pipeline {
                         error("FIREWALL_RULES must contain at least one rule")
                     }
 
-                    if (!env.VM_HOST || env.VM_HOST.trim() == '' || !env.VM_PORT || env.VM_PORT.trim() == '') {
-                        error("Jenkins global environment variables VM_HOST and VM_PORT must be set.")
-                    }
-
                     env.CLEAN_REPO_URL = repoUrl
                     env.CLEAN_BRANCH = branch
                     env.CLEAN_FIREWALL_RULES = cleanRules.join(';')
+                    env.TF_STATE_FILE = "/var/jenkins_home/tfstate/${params.CLOUD}-${params.APP_PORT}.tfstate"
                 }
             }
         }
@@ -123,28 +116,113 @@ pipeline {
         stage('Checkout') {
             steps {
                 checkout scm
-                sh '''
-                    set -e
-                    rm -rf app
-                    if [ -n "$CLEAN_BRANCH" ]; then
-                        git clone --depth 1 --branch "$CLEAN_BRANCH" "$CLEAN_REPO_URL" app
-                    else
-                        git clone --depth 1 "$CLEAN_REPO_URL" app
-                    fi
-                '''
+                script {
+                    if (params.ACTION == 'deploy') {
+                        sh '''
+                            set -e
+                            rm -rf app
+                            if [ -n "$CLEAN_BRANCH" ]; then
+                                git clone --depth 1 --branch "$CLEAN_BRANCH" "$CLEAN_REPO_URL" app
+                            else
+                                git clone --depth 1 "$CLEAN_REPO_URL" app
+                            fi
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Terraform') {
+            when {
+                expression { params.DEPLOY_TYPE == 'public' && params.CLOUD == 'azure' }
+            }
+            steps {
+                script {
+                    def ruleJsonList = []
+                    for (def r : env.CLEAN_FIREWALL_RULES.split(';')) {
+                        def p = r.split('\\|')
+                        ruleJsonList.add("{\"protocol\":\"${p[0]}\",\"port\":${p[1]},\"cidr\":\"${p[2]}\"}")
+                    }
+                    def tfVarsJson = "{\"app_port\":${params.APP_PORT},\"ssh_public_key_path\":\"/var/jenkins_home/.ssh/cloud_key.pub\",\"firewall_rules\":[${ruleJsonList.join(',')}]}"
+                    writeFile file: 'terraform/azure/deploy.tfvars.json', text: tfVarsJson
+
+                    withCredentials([
+                        string(credentialsId: 'azure-client-id', variable: 'ARM_CLIENT_ID'),
+                        string(credentialsId: 'azure-client-secret', variable: 'ARM_CLIENT_SECRET'),
+                        string(credentialsId: 'azure-tenant-id', variable: 'ARM_TENANT_ID'),
+                        string(credentialsId: 'azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID')
+                    ]) {
+                        if (params.ACTION == 'destroy') {
+                            sh '''
+                                set -e
+                                mkdir -p /var/jenkins_home/tfstate
+                                cd terraform/azure
+                                terraform init -input=false
+                                terraform destroy -auto-approve -input=false -state="${TF_STATE_FILE}" -var-file="deploy.tfvars.json"
+                            '''
+                        } else {
+                            sh '''
+                                set -e
+                                test -f /var/jenkins_home/.ssh/cloud_key || (echo "Missing /var/jenkins_home/.ssh/cloud_key" && exit 1)
+                                test -f /var/jenkins_home/.ssh/cloud_key.pub || (echo "Missing /var/jenkins_home/.ssh/cloud_key.pub" && exit 1)
+                                mkdir -p /var/jenkins_home/tfstate
+                                cd terraform/azure
+                                terraform init -input=false
+                                terraform apply -auto-approve -input=false -state="${TF_STATE_FILE}" -var-file="deploy.tfvars.json"
+                                terraform output -state="${TF_STATE_FILE}" -raw public_ip > /tmp/azure_public_ip.txt
+                            '''
+                            env.TARGET_PUBLIC_IP = readFile('/tmp/azure_public_ip.txt').trim()
+                            echo "Azure VM Public IP: ${env.TARGET_PUBLIC_IP}"
+                        }
+                    }
+                }
             }
         }
 
         stage('Deploy') {
+            when {
+                expression { params.ACTION == 'deploy' }
+            }
             steps {
+                script {
+                    if (params.DEPLOY_TYPE == 'private') {
+                        env.SSH_KEY_PATH = '/var/jenkins_home/.ssh/vm_key'
+                        env.SSH_USER = 'vagrant'
+                        env.SSH_HOST = env.VM_HOST.trim()
+                        env.SSH_PORT = env.VM_PORT.trim()
+                    } else {
+                        env.SSH_KEY_PATH = '/var/jenkins_home/.ssh/cloud_key'
+                        env.SSH_USER = 'azureuser'
+                        env.SSH_HOST = env.TARGET_PUBLIC_IP.trim()
+                        env.SSH_PORT = '22'
+                    }
+                }
                 sh '''
                     set -e
-                    SSH_OPTS="-i /var/jenkins_home/.ssh/vm_key -p ${VM_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
+                    SSH_OPTS="-i ${SSH_KEY_PATH} -p ${SSH_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
                     APP_DIR="/opt/apps/app-${APP_PORT}"
                     PID_FILE="/opt/apps/app-${APP_PORT}.pid"
 
+                    if [ "${DEPLOY_TYPE}" = "public" ]; then
+                        echo "Waiting for Azure VM SSH and cloud-init setup (up to 7 minutes)..."
+                        READY=0
+                        for i in $(seq 1 42); do
+                            if ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" "test -f /opt/apps/.ready" 2>/dev/null; then
+                                READY=1
+                                echo "Azure VM is ready."
+                                break
+                            fi
+                            echo "Attempt ${i}/42: waiting 10 seconds..."
+                            sleep 10
+                        done
+                        if [ "$READY" -ne 1 ]; then
+                            echo "ERROR: Timed out waiting for Azure VM SSH or startup setup."
+                            exit 1
+                        fi
+                    fi
+
                     echo "Removing any old app on port ${APP_PORT}..."
-                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' APP_PORT='${APP_PORT}' bash -s" <<'REMOTE_CLEAN'
+                    ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' APP_PORT='${APP_PORT}' bash -s" <<'REMOTE_CLEAN'
 set -e
 if [ -f "$PID_FILE" ]; then
     OLD_PID=$(cat "$PID_FILE" || true)
@@ -159,11 +237,11 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR"
 REMOTE_CLEAN
 
-                    echo "Uploading source code to VM..."
-                    tar -czf - -C app . | ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "tar -xzf - -C ${APP_DIR}"
+                    echo "Uploading source code..."
+                    tar -czf - -C app . | ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" "tar -xzf - -C ${APP_DIR}"
 
-                    echo "Installing dependencies and starting app on VM..."
-                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' APP_PORT='${APP_PORT}' bash -s" <<'REMOTE_DEPLOY'
+                    echo "Installing dependencies and starting app..."
+                    ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' APP_PORT='${APP_PORT}' bash -s" <<'REMOTE_DEPLOY'
 set -e
 cd "$APP_DIR"
 
@@ -232,17 +310,20 @@ REMOTE_DEPLOY
         }
 
         stage('Health check') {
+            when {
+                expression { params.ACTION == 'deploy' }
+            }
             steps {
                 sh '''
                     set -e
-                    SSH_OPTS="-i /var/jenkins_home/.ssh/vm_key -p ${VM_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
+                    SSH_OPTS="-i ${SSH_KEY_PATH} -p ${SSH_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
                     APP_DIR="/opt/apps/app-${APP_PORT}"
                     PID_FILE="/opt/apps/app-${APP_PORT}.pid"
 
                     echo "Waiting 15 seconds before health check..."
                     sleep 15
 
-                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' bash -s" <<'REMOTE_HEALTH'
+                    ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" "APP_DIR='${APP_DIR}' PID_FILE='${PID_FILE}' bash -s" <<'REMOTE_HEALTH'
 set -e
 if [ ! -f "$PID_FILE" ]; then
     echo "ERROR: PID file missing."
@@ -262,13 +343,16 @@ REMOTE_HEALTH
         }
 
         stage('Firewall') {
+            when {
+                expression { params.ACTION == 'deploy' && params.DEPLOY_TYPE == 'private' }
+            }
             steps {
                 sh '''
                     set -e
-                    SSH_OPTS="-i /var/jenkins_home/.ssh/vm_key -p ${VM_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
+                    SSH_OPTS="-i ${SSH_KEY_PATH} -p ${SSH_PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=15"
 
-                    echo "Applying UFW firewall rules on VM..."
-                    ssh ${SSH_OPTS} vagrant@"${VM_HOST}" "CLEAN_FIREWALL_RULES='${CLEAN_FIREWALL_RULES}' bash -s" <<'REMOTE_UFW'
+                    echo "Applying UFW firewall rules on VirtualBox VM..."
+                    ssh ${SSH_OPTS} "${SSH_USER}@${SSH_HOST}" "CLEAN_FIREWALL_RULES='${CLEAN_FIREWALL_RULES}' bash -s" <<'REMOTE_UFW'
 set -e
 sudo ufw --force reset
 sudo ufw default deny incoming
@@ -294,10 +378,18 @@ REMOTE_UFW
         }
 
         stage('Publish URL') {
+            when {
+                expression { params.ACTION == 'deploy' }
+            }
             steps {
                 script {
-                    def vmAddress = (env.VM_HOST.trim() == 'host.docker.internal') ? '192.168.56.10' : env.VM_HOST.trim()
-                    def finalUrl = "http://${vmAddress}:${params.APP_PORT}"
+                    def finalHost = ''
+                    if (params.DEPLOY_TYPE == 'private') {
+                        finalHost = (env.VM_HOST.trim() == 'host.docker.internal') ? '192.168.56.10' : env.VM_HOST.trim()
+                    } else {
+                        finalHost = env.TARGET_PUBLIC_IP.trim()
+                    }
+                    def finalUrl = "http://${finalHost}:${params.APP_PORT}"
                     writeFile file: 'url.txt', text: finalUrl
                     echo "Published URL: ${finalUrl}"
                 }
